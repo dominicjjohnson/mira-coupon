@@ -5,8 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 A WordPress plugin (`mira-coupon.php` + `mira-coupon.js`) that replaces Gravity Forms' own "Coupons"
-add-on. That add-on's live price-recalculation JS conflicted with this site's Stripe checkout and
-crashed form submission, so it was disabled. This plugin re-implements just enough of the same
+add-on. That add-on, used alongside "Multi-Currency for Gravity Forms" (IdeaWP), hung visitors'
+browsers completely on submission via the live price-recalculation JS both add-ons hook into,
+conflicting with this site's Stripe checkout. Both add-ons were disabled. This plugin re-implements just enough of the same
 functionality to work around that conflict: it checks a coupon code typed into a form field against
 a client-editable list, shows a confirmation message, and applies the discount only at the point
 Stripe is actually charged — never to the on-page price or the stored entry total.

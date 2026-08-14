@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Mira Coupon
- * Description: Lightweight replacement for Gravity Forms' own "Coupons" add-on. That add-on's live price recalculation JS was conflicting with this site's Stripe checkout and repeatedly crashing the form at submission, so it was disabled. This plugin instead checks a plain text field (CSS class "mira-coupon") against a client-editable list of codes (Forms &rarr; Mira Coupon) and shows a confirmation note. It deliberately does NOT touch Gravity Forms' on-page price/total calculation - the discount is applied only at the actual Stripe charge, after GF's own validation has passed, which is what avoids the crash. Requires Gravity Forms to be installed and active.
- * Version: 1.4.0
+ * Description: Lightweight replacement for Gravity Forms' own "Coupons" add-on. That add-on, used alongside "Multi-Currency for Gravity Forms" (IdeaWP), caused a browser-hanging crash at submission on this site's Stripe checkout form - the live price-recalculation JS both add-ons hook into was conflicting with a conditionally-priced product field. Both add-ons have been disabled. This plugin instead checks a plain text field (CSS class "mira-coupon") against a client-editable list of codes (Forms &rarr; Mira Coupon) and shows a confirmation note. It deliberately does NOT touch Gravity Forms' on-page price/total calculation - the discount is applied only at the actual Stripe charge, after GF's own validation has passed, which is what avoids the crash. Requires Gravity Forms to be installed and active.
+ * Version: 1.4.1
  * Author: Miramedia
  * Author URI: https://miramedia.co.uk
  */
@@ -14,7 +14,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 // Bump this on every change and it'll show up in the on-page success
 // message too, so you can confirm the live site is actually running
 // the version you just uploaded.
-define( 'MIRA_COUPON_VERSION', '1.4.0' );
+define( 'MIRA_COUPON_VERSION', '1.4.1' );
 
 // Option name used to store the editable code list in the database.
 define( 'MIRA_COUPON_OPTION', 'mira_coupon_codes' );
@@ -523,7 +523,7 @@ function mira_coupon_admin_page() {
 			<div class="notice notice-success is-dismissible"><p>Coupon "<?php echo esc_html( sanitize_text_field( wp_unslash( $_GET['mira_coupon_deleted'] ) ) ); ?>" deleted.</p></div>
 		<?php endif; ?>
 
-		<p>This plugin replaces Gravity Forms' own "Coupons" add-on, whose live price recalculation JS was conflicting with this site's Stripe checkout and crashing the form on submission. That add-on has been disabled; this plugin does the same job (checking a code and confirming it to the visitor) without touching the on-page price, which avoids the conflict. See <code>mira-coupon.php</code> for the full technical write-up.</p>
+		<p>This plugin replaces Gravity Forms' own "Coupons" add-on, which - used alongside "Multi-Currency for Gravity Forms" (IdeaWP) - was hanging visitors' browsers completely on submission via the live price-recalculation JS both add-ons hook into. Both add-ons have been disabled; this plugin does the same job (checking a code and confirming it to the visitor) without touching the on-page price, which avoids the conflict. See <code>mira-coupon.php</code> for the full technical write-up.</p>
 		<p>These are the currently valid discount codes. Add, or delete codes below - changes take effect immediately, site-wide.</p>
 		<p><strong>Note:</strong> entering a valid code on a form shows a confirmation message to the visitor, but does not change the Total shown on the page or the stored entry total - that still shows the full price by design. The discount is applied automatically to the actual amount charged via Stripe.</p>
 		<p><strong>Invoice / notification emails:</strong> to show the coupon and discounted price in an email, add these merge tags to the notification template (Forms &rarr; Notifications &rarr; edit &rarr; message body): <code>{mira_coupon_summary}</code> (e.g. "SPEAKER15 (15% off)" or "No coupon applied") and <code>{mira_discounted_total}</code> (the actual amount charged, e.g. "&pound;590.75"). Both work correctly even with no coupon applied.</p>
