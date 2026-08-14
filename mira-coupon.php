@@ -1,9 +1,10 @@
 <?php
 /**
  * Plugin Name: Mira Coupon
- * Description: Lightweight replacement for the Gravity Forms Coupons add-on. Checks a plain text field (CSS class "mira-coupon") against a small hardcoded list of codes and shows a confirmation note. Does NOT touch Gravity Forms' price/total calculation - the discount is applied manually at the next stage (invoicing/processing), by design, to avoid the crash we've been chasing in the Coupons add-on's live recalculation JS.
- * Version: 1.2.1
+ * Description: Lightweight replacement for Gravity Forms' own "Coupons" add-on. That add-on's live price recalculation JS was conflicting with this site's Stripe checkout and repeatedly crashing the form at submission, so it was disabled. This plugin instead checks a plain text field (CSS class "mira-coupon") against a client-editable list of codes (Forms &rarr; Mira Coupon) and shows a confirmation note. It deliberately does NOT touch Gravity Forms' on-page price/total calculation - the discount is applied only at the actual Stripe charge, after GF's own validation has passed, which is what avoids the crash. Requires Gravity Forms to be installed and active.
+ * Version: 1.4.0
  * Author: Miramedia
+ * Author URI: https://miramedia.co.uk
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -13,10 +14,47 @@ if ( ! defined( 'ABSPATH' ) ) {
 // Bump this on every change and it'll show up in the on-page success
 // message too, so you can confirm the live site is actually running
 // the version you just uploaded.
-define( 'MIRA_COUPON_VERSION', '1.3.0' );
+define( 'MIRA_COUPON_VERSION', '1.4.0' );
 
 // Option name used to store the editable code list in the database.
 define( 'MIRA_COUPON_OPTION', 'mira_coupon_codes' );
+
+/**
+ * Refuse to activate without Gravity Forms present and active. This
+ * plugin only exists to hook into GF's own form validation and Stripe
+ * feed filters - with no GF, there's nothing for it to do, and the
+ * merge tags / hooks below would just throw notices. Deactivates
+ * itself and shows an explanation instead of activating half-broken.
+ */
+register_activation_hook( __FILE__, 'mira_coupon_activate' );
+function mira_coupon_activate() {
+	if ( ! class_exists( 'GFForms' ) ) {
+		deactivate_plugins( plugin_basename( __FILE__ ) );
+		wp_die(
+			'<p><strong>Mira Coupon</strong> requires <strong>Gravity Forms</strong> to be installed and active first.</p>' .
+			'<p>Please install/activate Gravity Forms, then activate this plugin again.</p>' .
+			'<p><a href="' . esc_url( admin_url( 'plugins.php' ) ) . '">&laquo; Back to Plugins</a></p>',
+			'Plugin activation error',
+			array( 'back_link' => true )
+		);
+	}
+}
+
+/**
+ * Belt-and-braces: also bail out on every request if Gravity Forms
+ * gets deactivated later without this plugin being deactivated too
+ * (e.g. GF update/rollback). Shows an admin notice rather than fatal
+ * errors from the GF-dependent hooks further down this file.
+ */
+add_action( 'admin_init', 'mira_coupon_check_dependency' );
+function mira_coupon_check_dependency() {
+	if ( ! class_exists( 'GFForms' ) && current_user_can( 'activate_plugins' ) ) {
+		add_action( 'admin_notices', 'mira_coupon_missing_gf_notice' );
+	}
+}
+function mira_coupon_missing_gf_notice() {
+	echo '<div class="notice notice-error"><p><strong>Mira Coupon</strong> requires <strong>Gravity Forms</strong>, which is not currently active. Coupon codes will not work until Gravity Forms is reactivated.</p></div>';
+}
 
 /**
  * The original hardcoded list. Used only to seed the database option
@@ -395,17 +433,22 @@ function mira_coupon_replace_merge_tags( $text, $form, $entry, $url_encode, $esc
  * and a delete button on each row - so whoever manages entries day-to-
  * day can add/remove codes themselves without needing a developer to
  * edit the plugin file.
+ *
+ * Lives as a submenu under Gravity Forms' own "Forms" menu (rather
+ * than a top-level menu item) since it only makes sense in the
+ * context of GF forms, and is added on a very late priority so it
+ * sits at the bottom, below GF's own submenu items (Forms, entries,
+ * Import/Export, Add-Ons, Settings, etc).
  */
-add_action( 'admin_menu', 'mira_coupon_admin_menu' );
+add_action( 'admin_menu', 'mira_coupon_admin_menu', 999 );
 function mira_coupon_admin_menu() {
-	add_menu_page(
+	add_submenu_page(
+		'gf_edit_forms',
 		'Mira Coupon Codes',
 		'Mira Coupon',
 		'manage_options',
 		'mira-coupon',
-		'mira_coupon_admin_page',
-		'dashicons-tag',
-		80
+		'mira_coupon_admin_page'
 	);
 }
 
@@ -480,6 +523,7 @@ function mira_coupon_admin_page() {
 			<div class="notice notice-success is-dismissible"><p>Coupon "<?php echo esc_html( sanitize_text_field( wp_unslash( $_GET['mira_coupon_deleted'] ) ) ); ?>" deleted.</p></div>
 		<?php endif; ?>
 
+		<p>This plugin replaces Gravity Forms' own "Coupons" add-on, whose live price recalculation JS was conflicting with this site's Stripe checkout and crashing the form on submission. That add-on has been disabled; this plugin does the same job (checking a code and confirming it to the visitor) without touching the on-page price, which avoids the conflict. See <code>mira-coupon.php</code> for the full technical write-up.</p>
 		<p>These are the currently valid discount codes. Add, or delete codes below - changes take effect immediately, site-wide.</p>
 		<p><strong>Note:</strong> entering a valid code on a form shows a confirmation message to the visitor, but does not change the Total shown on the page or the stored entry total - that still shows the full price by design. The discount is applied automatically to the actual amount charged via Stripe.</p>
 		<p><strong>Invoice / notification emails:</strong> to show the coupon and discounted price in an email, add these merge tags to the notification template (Forms &rarr; Notifications &rarr; edit &rarr; message body): <code>{mira_coupon_summary}</code> (e.g. "SPEAKER15 (15% off)" or "No coupon applied") and <code>{mira_discounted_total}</code> (the actual amount charged, e.g. "&pound;590.75"). Both work correctly even with no coupon applied.</p>
@@ -532,6 +576,9 @@ function mira_coupon_admin_page() {
 			<?php submit_button( 'Add Coupon' ); ?>
 		</form>
 		<p style="color:#666;">Adding a code that already exists will overwrite its discount percentage.</p>
+
+		<hr />
+		<p style="color:#666;">Mira Coupon plugin, built by <a href="https://miramedia.co.uk" target="_blank" rel="noopener noreferrer">Miramedia</a>.</p>
 	</div>
 	<?php
 }
