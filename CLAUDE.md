@@ -87,6 +87,40 @@ pattern exists, so don't replace it with a fixed version string.
 Forms' own log viewer (Forms → Settings → Logging) when GF's logging add-on is active. Useful for
 diagnosing why a code didn't match during a real submission without server access.
 
+**Currency lock (per form)**: a second, unrelated feature bolted onto this plugin because it already
+had the right admin-UI/options-table scaffolding. The site only ever takes payment in USD or GBP.
+On some pages the on-page price was being rewritten to the wrong currency symbol by client-side JS
+that is **not** Multi-Currency for Gravity Forms — that plugin's own geo-detection was confirmed
+correctly set to a static, form-based currency (curl vs. browser testing showed the server always
+renders the right price). The actual cause turned out to be two separate, unrelated bugs with the
+same symptom: WPBakery's own front-end JS rewrites it on a stock theme with WPBakery active, and
+this site's "pink" theme rewrites it independently even with WPBakery switched off. Rather than
+patch two pieces of vendor/theme code, `mira_coupon_get_currency_overrides()` reads a
+`form_id => 'usd'|'gbp'` map from the `mira_coupon_currency_by_form` option (admin UI: Forms → Mira
+Coupon → "Currency lock (per form)", listing every active GF form with a Default/$/£ dropdown, saved
+as one batch via `admin_post_mira_coupon_save_currency`). This map, plus the `usd`/`gbp` → symbol
+lookup from `mira_coupon_currency_symbols()`, is localized into `MiraCouponData.currencyByForm` /
+`currencySymbols` alongside the coupon codes.
+
+The enforcement itself lives entirely in `mira-coupon.js`, in a second, independent IIFE. It
+deliberately uses a **300ms polling interval** re-querying `#gform_wrapper_{id}` by ID fresh on every
+tick, rather than a single `MutationObserver` attached once — that was the first implementation, and
+it went silent in real testing: Gravity Forms 2.9+ has its own visibility-driven re-render lifecycle
+(`gform_pre_post_render` / `triggerPostRenderEvents`, confirmed present in this site's rendered
+markup), and WPBakery/the theme can replace the `#gform_wrapper_{id}` element wholesale rather than
+editing its text in place — either of which leaves an observer watching a detached node with nothing
+left to fire on. Polling for the current wrapper element every tick and walking its text nodes with a
+`TreeWalker`, regex-replacing any of our known currency symbols with the desired one, works regardless
+of *how* a rewrite happens (in-place text edit, full node replace, delayed AJAX re-render, a rewriter
+with its own repeating timer) without needing to know its internals. It also separately corrects
+`value` on any `<input>`/`<textarea>` inside the wrapper — confirmed necessary on at least one form
+where the displayed price/total is a readonly `<input>`, not a text node at all (`wrapper.innerText`
+came back with no symbol or number even though one was clearly visible on screen), so the
+`TreeWalker` pass alone silently did nothing. This is **symbol-only** — it
+never touches the numeric value, so GF's own legitimate price recalculation (selecting
+products/quantities) keeps working normally, and it has no effect on the actual amount charged via
+Stripe (which this bug never affected — only the on-page display was ever wrong).
+
 ## Testing changes
 
 There's no automated test suite. To verify a change:
@@ -100,3 +134,7 @@ There's no automated test suite. To verify a change:
    - any notification using `{mira_discounted_total}` / `{mira_coupon_summary}` renders correctly.
 3. If touching the admin page, confirm add/delete round-trip correctly and that the plugin still
    refuses to activate with Gravity Forms deactivated.
+4. If touching the currency lock: set a form to $ or £ on the admin page, load that form on a real
+   (non-preview) page where the wrong-symbol bug reproduces, and confirm the price snaps to and stays
+   at the locked symbol - including after changing a product/quantity selection, to confirm the
+   numeric value still updates normally and isn't frozen by the lock.

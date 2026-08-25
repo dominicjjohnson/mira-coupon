@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Mira Coupon
- * Description: Lightweight replacement for Gravity Forms' own "Coupons" add-on. That add-on, used alongside "Multi-Currency for Gravity Forms" (IdeaWP), caused a browser-hanging crash at submission on this site's Stripe checkout form - the live price-recalculation JS both add-ons hook into was conflicting with a conditionally-priced product field. Both add-ons have been disabled. This plugin instead checks a plain text field (CSS class "mira-coupon") against a client-editable list of codes (Forms &rarr; Mira Coupon) and shows a confirmation note. It deliberately does NOT touch Gravity Forms' on-page price/total calculation - the discount is applied only at the actual Stripe charge, after GF's own validation has passed, which is what avoids the crash. Requires Gravity Forms to be installed and active.
- * Version: 1.4.1
+ * Description: Lightweight replacement for Gravity Forms' own "Coupons" add-on. That add-on, used alongside "Multi-Currency for Gravity Forms" (IdeaWP), caused a browser-hanging crash at submission on this site's Stripe checkout form - the live price-recalculation JS both add-ons hook into was conflicting with a conditionally-priced product field. Both add-ons have been disabled. This plugin instead checks a plain text field (CSS class "mira-coupon") against a client-editable list of codes (Forms &rarr; Mira Coupon) and shows a confirmation note. It deliberately does NOT touch Gravity Forms' on-page price/total calculation - the discount is applied only at the actual Stripe charge, after GF's own validation has passed, which is what avoids the crash. Also includes an optional per-form currency lock (Forms &rarr; Mira Coupon) that forces the on-page price display to $ or £, to work around unrelated client-side currency-rewriting bugs found in WPBakery and this site's theme. Requires Gravity Forms to be installed and active.
+ * Version: 1.5.2
  * Author: Miramedia
  * Author URI: https://miramedia.co.uk
  */
@@ -14,10 +14,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 // Bump this on every change and it'll show up in the on-page success
 // message too, so you can confirm the live site is actually running
 // the version you just uploaded.
-define( 'MIRA_COUPON_VERSION', '1.4.1' );
+define( 'MIRA_COUPON_VERSION', '1.5.2' );
 
 // Option name used to store the editable code list in the database.
 define( 'MIRA_COUPON_OPTION', 'mira_coupon_codes' );
+
+// Option name used to store the per-form currency lock overrides.
+define( 'MIRA_COUPON_CURRENCY_OPTION', 'mira_coupon_currency_by_form' );
 
 /**
  * Refuse to activate without Gravity Forms present and active. This
@@ -99,6 +102,49 @@ function mira_coupon_sanitize_code( $code ) {
 }
 
 /**
+ * Currency lock: forces the ON-PAGE display of a form's product/total
+ * price to a fixed currency ($ or £), per form, regardless of what any
+ * other plugin or theme JS tries to do to it client-side.
+ *
+ * Background: we only ever take payment in USD or GBP. Multi-Currency
+ * for Gravity Forms' own geo-detection was confirmed (via curl vs.
+ * browser testing) to be correctly configured "form-based" (static)
+ * on the affected forms - the server always renders the right price.
+ * But something client-side was still rewriting the displayed price
+ * to £ on real pages (confirmed present with WPBakery active OR with
+ * the site's "pink" theme active, independently of each other, but
+ * absent on a stock theme with WPBakery off and absent on GF's own
+ * preview URL). Finding and fixing two separate pieces of vendor/theme
+ * code wasn't worth it - this locks the DISPLAYED symbol back to
+ * whichever currency the form is meant to use, no matter which script
+ * touched it last. See mira-coupon.js for how the lock is enforced.
+ *
+ * This only ever corrects the currency SYMBOL shown on screen. It does
+ * NOT touch the numeric value GF calculates (so genuine price changes
+ * from selecting products/quantities still work normally), and it has
+ * no effect on the actual amount charged via Stripe, which was never
+ * affected by this bug in the first place (curl always showed the
+ * correct server-rendered price).
+ */
+function mira_coupon_get_currency_overrides() {
+	$overrides = get_option( MIRA_COUPON_CURRENCY_OPTION, array() );
+	return is_array( $overrides ) ? $overrides : array();
+}
+
+/**
+ * Map of the two currencies we ever take payment in to the symbol
+ * that should be shown on screen. Deliberately just these two - add
+ * another here (and to the admin page's <select>) if that ever
+ * changes, rather than trying to support arbitrary currencies.
+ */
+function mira_coupon_currency_symbols() {
+	return array(
+		'usd' => '$',
+		'gbp' => '£',
+	);
+}
+
+/**
  * Enqueue the front-end script on any page that might contain a
  * Gravity Forms form. Kept narrow (only loads when a gform is
  * actually on the page) rather than site-wide.
@@ -131,10 +177,15 @@ function mira_coupon_enqueue_script() {
 	// Pass the codes to JS as an object of CODE => percentage, plus the
 	// plugin version so the success message can show it - lets you
 	// confirm at a glance that the live site is running the code you
-	// just deployed, not a stale cached copy.
+	// just deployed, not a stale cached copy. Also pass the per-form
+	// currency lock overrides + symbol map, so the front-end enforcer
+	// (see mira-coupon.js) knows which forms to watch and which symbol
+	// to snap back to.
 	wp_localize_script( 'mira-coupon', 'MiraCouponData', array(
-		'codes'   => mira_coupon_get_codes(),
-		'version' => MIRA_COUPON_VERSION,
+		'codes'            => mira_coupon_get_codes(),
+		'version'          => MIRA_COUPON_VERSION,
+		'currencyByForm'   => mira_coupon_get_currency_overrides(),
+		'currencySymbols'  => mira_coupon_currency_symbols(),
 	) );
 
 	wp_enqueue_script( 'mira-coupon' );
@@ -508,9 +559,59 @@ function mira_coupon_handle_delete() {
 	exit;
 }
 
+/**
+ * Handles the "Save currency lock" form on the admin page - a single
+ * batch save covering every form at once, rather than one row at a
+ * time like the coupon codes above, since there can be a lot of forms
+ * and re-selecting a dropdown then submitting per-row would be tedious.
+ * Any form left on "Default (no lock)" is removed from the option
+ * entirely, so the option only ever lists forms that have an explicit
+ * override.
+ */
+add_action( 'admin_post_mira_coupon_save_currency', 'mira_coupon_handle_save_currency' );
+function mira_coupon_handle_save_currency() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( esc_html__( 'You do not have permission to do this.' ) );
+	}
+	check_admin_referer( 'mira_coupon_save_currency' );
+
+	$valid_currencies = array_keys( mira_coupon_currency_symbols() );
+	$submitted        = isset( $_POST['mira_coupon_currency'] ) && is_array( $_POST['mira_coupon_currency'] )
+		? wp_unslash( $_POST['mira_coupon_currency'] )
+		: array();
+
+	$overrides = array();
+	foreach ( $submitted as $form_id => $currency ) {
+		$form_id  = absint( $form_id );
+		$currency = sanitize_text_field( $currency );
+		if ( $form_id && in_array( $currency, $valid_currencies, true ) ) {
+			$overrides[ $form_id ] = $currency;
+		}
+		// Anything else (empty/"default"/unrecognised) is simply not
+		// carried over, which is how a form gets unlocked again.
+	}
+
+	update_option( MIRA_COUPON_CURRENCY_OPTION, $overrides );
+
+	wp_safe_redirect( add_query_arg( array(
+		'page'                    => 'mira-coupon',
+		'mira_coupon_currency_saved' => 1,
+	), admin_url( 'admin.php' ) ) );
+	exit;
+}
+
 function mira_coupon_admin_page() {
 	$codes = mira_coupon_get_codes();
 	ksort( $codes );
+
+	$currency_overrides = mira_coupon_get_currency_overrides();
+	$currency_symbols   = mira_coupon_currency_symbols();
+	// Active, non-trashed forms only - trashed/inactive forms won't be
+	// shown to visitors anyway, so there's nothing useful to lock.
+	$gf_forms = class_exists( 'GFAPI' ) ? GFAPI::get_forms( true, false ) : array();
+	usort( $gf_forms, function ( $a, $b ) {
+		return strcasecmp( rgar( $a, 'title' ), rgar( $b, 'title' ) );
+	} );
 	?>
 	<div class="wrap">
 		<h1>Mira Coupon Codes <small style="font-weight:normal;color:#666;">v<?php echo esc_html( MIRA_COUPON_VERSION ); ?></small></h1>
@@ -521,6 +622,8 @@ function mira_coupon_admin_page() {
 			<div class="notice notice-error is-dismissible"><p>Please enter a coupon code (letters/numbers only).</p></div>
 		<?php elseif ( ! empty( $_GET['mira_coupon_deleted'] ) ) : ?>
 			<div class="notice notice-success is-dismissible"><p>Coupon "<?php echo esc_html( sanitize_text_field( wp_unslash( $_GET['mira_coupon_deleted'] ) ) ); ?>" deleted.</p></div>
+		<?php elseif ( ! empty( $_GET['mira_coupon_currency_saved'] ) ) : ?>
+			<div class="notice notice-success is-dismissible"><p>Currency lock settings saved.</p></div>
 		<?php endif; ?>
 
 		<p>This plugin replaces Gravity Forms' own "Coupons" add-on, which - used alongside "Multi-Currency for Gravity Forms" (IdeaWP) - was hanging visitors' browsers completely on submission via the live price-recalculation JS both add-ons hook into. Both add-ons have been disabled; this plugin does the same job (checking a code and confirming it to the visitor) without touching the on-page price, which avoids the conflict. See <code>mira-coupon.php</code> for the full technical write-up.</p>
@@ -576,6 +679,52 @@ function mira_coupon_admin_page() {
 			<?php submit_button( 'Add Coupon' ); ?>
 		</form>
 		<p style="color:#666;">Adding a code that already exists will overwrite its discount percentage.</p>
+
+		<hr />
+
+		<h2>Currency lock (per form)</h2>
+		<p>We only ever take payment in <strong>$ USD</strong> or <strong>£ GBP</strong>. If a form's on-page
+		price ever gets shown in the wrong currency because of something else on the site rewriting it
+		client-side (a page builder, theme script, etc.) - rather than the price itself being wrong -
+		lock that form to the correct symbol here. This only forces which <em>symbol</em> is displayed;
+		it does not change the number GF calculates and has no effect on the amount actually charged via
+		Stripe. Leave a form on "Default" if it's displaying correctly already.</p>
+
+		<?php if ( empty( $gf_forms ) ) : ?>
+			<p><em>No active Gravity Forms forms found.</em></p>
+		<?php else : ?>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<?php wp_nonce_field( 'mira_coupon_save_currency' ); ?>
+				<input type="hidden" name="action" value="mira_coupon_save_currency" />
+				<table class="widefat striped" style="max-width: 600px;">
+					<thead>
+						<tr>
+							<th>Form</th>
+							<th>Currency lock</th>
+						</tr>
+					</thead>
+					<tbody>
+						<?php foreach ( $gf_forms as $gf_form ) :
+							$form_id = rgar( $gf_form, 'id' );
+							$current = isset( $currency_overrides[ $form_id ] ) ? $currency_overrides[ $form_id ] : '';
+						?>
+							<tr>
+								<td><?php echo esc_html( rgar( $gf_form, 'title' ) ); ?> <span style="color:#999;">(#<?php echo esc_html( $form_id ); ?>)</span></td>
+								<td>
+									<select name="mira_coupon_currency[<?php echo esc_attr( $form_id ); ?>]">
+										<option value="" <?php selected( $current, '' ); ?>>Default (no lock)</option>
+										<?php foreach ( $currency_symbols as $code => $symbol ) : ?>
+											<option value="<?php echo esc_attr( $code ); ?>" <?php selected( $current, $code ); ?>><?php echo esc_html( $symbol . ' ' . strtoupper( $code ) ); ?></option>
+										<?php endforeach; ?>
+									</select>
+								</td>
+							</tr>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+				<?php submit_button( 'Save Currency Lock Settings' ); ?>
+			</form>
+		<?php endif; ?>
 
 		<hr />
 		<p style="color:#666;">Mira Coupon plugin, built by <a href="https://miramedia.co.uk" target="_blank" rel="noopener noreferrer">Miramedia</a>.</p>
